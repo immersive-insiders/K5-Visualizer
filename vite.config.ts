@@ -6,6 +6,7 @@ import react from '@vitejs/plugin-react'
 // (https://<user>.github.io/<repo>/). If you prefer absolute paths, set
 // base to '/<repo>/' instead.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react({ jsxImportSource: '@webspatial/react-sdk' })],
   base: './',
+  server: { host: true },
 })
