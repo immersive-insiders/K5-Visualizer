@@ -1,9 +1,16 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef, CSSProperties } from 'react'
 import * as THREE from 'three'
+import { Reality, World, Sphere, Material } from '@webspatial/react-sdk'
+
+// Decided once at module load. The PICO Web App runtime puts "WebSpatial" in the UA;
+// a normal browser does not, so it falls through to the Three.js renderer below.
+const IS_XR = typeof navigator !== 'undefined' && /WebSpatial/.test(navigator.userAgent)
 
 type Props = { depth: number }
+type Vec3 = { x: number; y: number; z: number }
 
-// K5 vertex layouts.
+// ── Shared graph geometry ─────────────────────────────────────────────────────
+
 // P3: tetrahedron + center vertex — the crossing-free 3D embedding.
 const P3: [number, number, number][] = [
   [1, 1, 1],
@@ -12,19 +19,112 @@ const P3: [number, number, number][] = [
   [-1, -1, 1],
   [0, 0, 0],
 ]
-// P2: flat regular pentagon (z = 0) — the classic 2D drawing where edges must cross.
+// P2: flat regular pentagon (z = 0).
 const P2: [number, number, number][] = Array.from({ length: 5 }, (_, i) => {
   const a = -Math.PI / 2 + (i * 2 * Math.PI) / 5
   return [Math.cos(a) * 1.4, Math.sin(a) * 1.4, 0]
 })
-// all 10 edges of the complete graph on 5 vertices
 const EDGES: [number, number][] = []
 for (let i = 0; i < 5; i++) for (let j = i + 1; j < 5; j++) EDGES.push([i, j])
+
+function rot(p: number[], ax: number, ay: number): number[] {
+  const [x, y, z] = p
+  const cy = Math.cos(ay)
+  const sy = Math.sin(ay)
+  const x1 = x * cy + z * sy
+  const z1 = -x * sy + z * cy
+  const cx = Math.cos(ax)
+  const sx = Math.sin(ax)
+  return [x1, y * cx - z1 * sx, y * sx + z1 * cx]
+}
+
+// ── App (XR) renderer: position-only volumetric graph ─────────────────────────
+// Nodes and edges are ALL spheres. Edges are short strings of small spheres from
+// dot A to dot B. Only `position` is used — never rotation/scale — because position
+// is the one transform confirmed to render correctly on-device. This sidesteps the
+// box/cylinder orientation bugs entirely.
+
+const UNIT_M = 0.085 // meters per normalized unit (raise = bigger/more pop; too big overlaps the slider)
+const Z_PUSH = 0.06 // shift whole graph toward the viewer, out of the panel (raise = more out)
+const NODE_R_XR = 0.022 // node spheres
+const EDGE_DOT_R = 0.011 // edge beads
+const EDGE_DOTS = 7 // beads per edge (interior points); overlap → reads as a line
+
+function buildXRScene(t: number, ax: number, ay: number): { nodes: Vec3[]; dots: Vec3[] } {
+  const nodes: Vec3[] = []
+  for (let i = 0; i < 5; i++) {
+    const p = [
+      (1 - t) * P3[i][0] + t * P2[i][0],
+      (1 - t) * P3[i][1] + t * P2[i][1],
+      (1 - t) * P3[i][2] + t * P2[i][2],
+    ]
+    const r = rot(p, ax, ay)
+    nodes.push({ x: r[0] * UNIT_M, y: r[1] * UNIT_M, z: r[2] * UNIT_M + Z_PUSH })
+  }
+
+  const dots: Vec3[] = []
+  EDGES.forEach(([a, b]) => {
+    const A = nodes[a]
+    const B = nodes[b]
+    for (let k = 1; k <= EDGE_DOTS; k++) {
+      const f = k / (EDGE_DOTS + 1)
+      dots.push({
+        x: A.x + (B.x - A.x) * f,
+        y: A.y + (B.y - A.y) * f,
+        z: A.z + (B.z - A.z) * f,
+      })
+    }
+  })
+
+  return { nodes, dots }
+}
+
+function K5Reality3D({ depth }: Props) {
+  const t = 1 - depth / 100
+  const damp = 1 - t // settle face-on (flat pentagon toward viewer) at the 2D end
+  // Fixed viewing tilt; the user physically walks around for other angles.
+  const scene = useMemo(() => buildXRScene(t, -0.45 * damp, 0.7 * damp), [t, damp])
+
+  const logged = useRef(false)
+  useEffect(() => {
+    if (logged.current) return
+    logged.current = true
+    console.log('[K5] XR =', IS_XR, '| UA =', navigator.userAgent)
+    console.log('[K5] nodes =', JSON.stringify(scene.nodes))
+    console.log('[K5] edge-bead count =', scene.dots.length)
+  }, [scene])
+
+  return (
+    <Reality
+      className="k5-canvas"
+      style={
+        {
+          width: '100%',
+          height: '340px',
+          display: 'block',
+          '--xr-depth': '900px',
+        } as CSSProperties
+      }
+    >
+      <Material type="unlit" id="node-mat" color="#1d9e75" />
+      <Material type="unlit" id="edge-mat" color="#5f5e5a" />
+      <World>
+        {scene.nodes.map((n, i) => (
+          <Sphere key={`n${i}`} radius={NODE_R_XR} materials={['node-mat']} position={n} />
+        ))}
+        {scene.dots.map((d, i) => (
+          <Sphere key={`d${i}`} radius={EDGE_DOT_R} materials={['edge-mat']} position={d} />
+        ))}
+      </World>
+    </Reality>
+  )
+}
+
+// ── Browser renderer: Three.js flat 3D (reliable fallback) ────────────────────
 
 const NODE_R = 0.14
 const EDGE_R = 0.03
 
-// Number sprite (1..5) that always faces the camera, sitting just above a node.
 function makeLabelSprite(n: number, color: string): THREE.Sprite {
   const c = document.createElement('canvas')
   c.width = c.height = 64
@@ -42,9 +142,8 @@ function makeLabelSprite(n: number, color: string): THREE.Sprite {
   return s
 }
 
-export default function K5Canvas({ depth }: Props) {
+function K5ThreeGraph({ depth }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  // latest slider value, readable from inside the animation loop without restarting it
   const depthRef = useRef(depth)
   depthRef.current = depth
 
@@ -54,14 +153,13 @@ export default function K5Canvas({ depth }: Props) {
 
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-    renderer.setClearAlpha(0) // transparent — the card background shows through
+    renderer.setClearAlpha(0)
 
     const scene = new THREE.Scene()
     const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100)
     camera.position.set(0, 0, 4.6)
     camera.lookAt(0, 0, 0)
 
-    // Lighting gives the spheres/edges real shading so depth reads clearly.
     scene.add(new THREE.AmbientLight(0xffffff, 0.8))
     const key = new THREE.DirectionalLight(0xffffff, 0.7)
     key.position.set(2, 3, 4)
@@ -70,7 +168,6 @@ export default function K5Canvas({ depth }: Props) {
     fill.position.set(-3, -2, -2)
     scene.add(fill)
 
-    // Materials, colours pulled from the same CSS variables the rest of the app uses.
     const nodeMat = new THREE.MeshPhongMaterial({ color: 0x1d9e75, shininess: 60 })
     const edgeMat = new THREE.MeshPhongMaterial({ color: 0x5f5e5a, shininess: 20 })
     let labelColor = '#ffffff'
@@ -85,7 +182,6 @@ export default function K5Canvas({ depth }: Props) {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     mq.addEventListener('change', readColors)
 
-    // Everything that spins lives under one group.
     const graph = new THREE.Group()
     scene.add(graph)
 
@@ -101,20 +197,16 @@ export default function K5Canvas({ depth }: Props) {
 
     const edgeGroup = new THREE.Group()
     graph.add(edgeGroup)
-
     const Y = new THREE.Vector3(0, 1, 0)
     const va = new THREE.Vector3()
     const vb = new THREE.Vector3()
     const dir = new THREE.Vector3()
-
     const nodePos = (i: number, t: number, out: THREE.Vector3) =>
       out.set(
         (1 - t) * P3[i][0] + t * P2[i][0],
         (1 - t) * P3[i][1] + t * P2[i][1],
         (1 - t) * P3[i][2] + t * P2[i][2],
       )
-
-    // Rebuild node positions + edge cylinders for a given morph amount t (0 = 3D, 1 = flat).
     const rebuild = (t: number) => {
       nodes.forEach((m, i) => nodePos(i, t, m.position))
       for (const c of edgeGroup.children) (c as THREE.Mesh).geometry.dispose()
@@ -127,9 +219,7 @@ export default function K5Canvas({ depth }: Props) {
         if (len < 1e-5) return
         const geo = new THREE.CylinderGeometry(EDGE_R, EDGE_R, len, 12)
         const mesh = new THREE.Mesh(geo, edgeMat)
-        mesh.position.copy(va).add(vb).multiplyScalar(0.5) // midpoint
-        // CylinderGeometry runs along +Y; rotate that axis onto the edge direction.
-        // setFromUnitVectors is the robust quaternion orientation (no Euler angles).
+        mesh.position.copy(va).add(vb).multiplyScalar(0.5)
         mesh.quaternion.setFromUnitVectors(Y, dir.normalize())
         edgeGroup.add(mesh)
       })
@@ -147,7 +237,6 @@ export default function K5Canvas({ depth }: Props) {
     ro.observe(canvas)
     resize()
 
-    // Drag to spin, auto-rotate when idle — same feel as the original canvas.
     let autoY = 0
     let dragX = 0
     let dragY = 0
@@ -184,7 +273,7 @@ export default function K5Canvas({ depth }: Props) {
         rebuild(t)
       }
       if (!dragging) autoY += 0.006
-      const damp = 1 - t // settle face-on (flat pentagon toward the viewer) at the 2D end
+      const damp = 1 - t
       graph.rotation.set((-0.35 + dragX) * damp, (autoY + dragY) * damp, 0)
       renderer.render(scene, camera)
       raf = requestAnimationFrame(animate)
@@ -214,4 +303,10 @@ export default function K5Canvas({ depth }: Props) {
   }, [])
 
   return <canvas ref={canvasRef} className="k5-canvas" />
+}
+
+// ── Public export ─────────────────────────────────────────────────────────────
+
+export default function K5Canvas(props: Props) {
+  return IS_XR ? <K5Reality3D {...props} /> : <K5ThreeGraph {...props} />
 }

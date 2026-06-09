@@ -68,12 +68,14 @@ h2 {
 }
 
 .card {
-  background: var(--bg-primary);
+  /* transparent so the floating panel shows the room/passthrough behind it.
+     For an opaque white card on desktop instead, set this back to var(--bg-primary). */
+  background: transparent;
   border: 0.5px solid var(--border);
   border-radius: 12px;
   padding: 1rem 1.25rem;
   position: relative;
-  --xr-background-material: translucent;
+  --xr-background-material: transparent;
   --xr-back: 40px;
 }
 
