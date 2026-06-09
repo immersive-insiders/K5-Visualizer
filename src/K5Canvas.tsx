@@ -1,91 +1,159 @@
 import { useEffect, useRef } from 'react'
+import * as THREE from 'three'
 
 type Props = { depth: number }
 
-type Pt = { x: number; y: number; z: number }
+// K5 vertex layouts.
+// P3: tetrahedron + center vertex — the crossing-free 3D embedding.
+const P3: [number, number, number][] = [
+  [1, 1, 1],
+  [1, -1, -1],
+  [-1, 1, -1],
+  [-1, -1, 1],
+  [0, 0, 0],
+]
+// P2: flat regular pentagon (z = 0) — the classic 2D drawing where edges must cross.
+const P2: [number, number, number][] = Array.from({ length: 5 }, (_, i) => {
+  const a = -Math.PI / 2 + (i * 2 * Math.PI) / 5
+  return [Math.cos(a) * 1.4, Math.sin(a) * 1.4, 0]
+})
+// all 10 edges of the complete graph on 5 vertices
+const EDGES: [number, number][] = []
+for (let i = 0; i < 5; i++) for (let j = i + 1; j < 5; j++) EDGES.push([i, j])
+
+const NODE_R = 0.14
+const EDGE_R = 0.03
+
+// Number sprite (1..5) that always faces the camera, sitting just above a node.
+function makeLabelSprite(n: number, color: string): THREE.Sprite {
+  const c = document.createElement('canvas')
+  c.width = c.height = 64
+  const cx = c.getContext('2d')!
+  cx.clearRect(0, 0, 64, 64)
+  cx.fillStyle = color
+  cx.font = 'bold 42px sans-serif'
+  cx.textAlign = 'center'
+  cx.textBaseline = 'middle'
+  cx.fillText(String(n), 32, 34)
+  const tex = new THREE.CanvasTexture(c)
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false })
+  const s = new THREE.Sprite(mat)
+  s.scale.set(0.42, 0.42, 1)
+  return s
+}
 
 export default function K5Canvas({ depth }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  // keep the latest depth value readable from inside the animation loop
-  // without restarting the effect on every change
+  // latest slider value, readable from inside the animation loop without restarting it
   const depthRef = useRef(depth)
   depthRef.current = depth
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
 
-    let COL_EDGE = ''
-    let COL_NODE = ''
-    let COL_NODETXT = ''
-    let COL_HALO = ''
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true })
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    renderer.setClearAlpha(0) // transparent — the card background shows through
+
+    const scene = new THREE.Scene()
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100)
+    camera.position.set(0, 0, 4.6)
+    camera.lookAt(0, 0, 0)
+
+    // Lighting gives the spheres/edges real shading so depth reads clearly.
+    scene.add(new THREE.AmbientLight(0xffffff, 0.8))
+    const key = new THREE.DirectionalLight(0xffffff, 0.7)
+    key.position.set(2, 3, 4)
+    scene.add(key)
+    const fill = new THREE.DirectionalLight(0xffffff, 0.3)
+    fill.position.set(-3, -2, -2)
+    scene.add(fill)
+
+    // Materials, colours pulled from the same CSS variables the rest of the app uses.
+    const nodeMat = new THREE.MeshPhongMaterial({ color: 0x1d9e75, shininess: 60 })
+    const edgeMat = new THREE.MeshPhongMaterial({ color: 0x5f5e5a, shininess: 20 })
+    let labelColor = '#ffffff'
     const readColors = () => {
       const s = getComputedStyle(document.documentElement)
       const g = (n: string, f: string) => s.getPropertyValue(n).trim() || f
-      COL_EDGE = g('--edge', '#5F5E5A')
-      COL_NODE = g('--node', '#378ADD')
-      COL_NODETXT = g('--node-text', '#ffffff')
-      COL_HALO = g('--bg-primary', '#ffffff')
+      nodeMat.color.set(g('--node', '#1d9e75'))
+      edgeMat.color.set(g('--edge', '#5f5e5a'))
+      labelColor = g('--node-text', '#ffffff')
     }
     readColors()
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     mq.addEventListener('change', readColors)
 
-    // K5 vertices: a tetrahedron plus a center vertex — crossing-free in 3D
-    const S = 0.95
-    const P3: number[][] = [
-      [1, 1, 1],
-      [1, -1, -1],
-      [-1, 1, -1],
-      [-1, -1, 1],
-      [0, 0, 0],
-    ].map((p) => p.map((c) => c * S))
+    // Everything that spins lives under one group.
+    const graph = new THREE.Group()
+    scene.add(graph)
 
-    // flat regular-pentagon layout: the classic drawing where edges must cross
-    const P2: number[][] = []
-    for (let i = 0; i < 5; i++) {
-      const a = -Math.PI / 2 + (i * 2 * Math.PI) / 5
-      P2.push([Math.cos(a) * 1.35, Math.sin(a) * 1.35, 0])
+    const nodeGeo = new THREE.SphereGeometry(NODE_R, 28, 18)
+    const nodes: THREE.Mesh[] = P3.map((_, i) => {
+      const m = new THREE.Mesh(nodeGeo, nodeMat)
+      const lbl = makeLabelSprite(i + 1, labelColor)
+      lbl.position.set(0, NODE_R + 0.16, 0)
+      m.add(lbl)
+      graph.add(m)
+      return m
+    })
+
+    const edgeGroup = new THREE.Group()
+    graph.add(edgeGroup)
+
+    const Y = new THREE.Vector3(0, 1, 0)
+    const va = new THREE.Vector3()
+    const vb = new THREE.Vector3()
+    const dir = new THREE.Vector3()
+
+    const nodePos = (i: number, t: number, out: THREE.Vector3) =>
+      out.set(
+        (1 - t) * P3[i][0] + t * P2[i][0],
+        (1 - t) * P3[i][1] + t * P2[i][1],
+        (1 - t) * P3[i][2] + t * P2[i][2],
+      )
+
+    // Rebuild node positions + edge cylinders for a given morph amount t (0 = 3D, 1 = flat).
+    const rebuild = (t: number) => {
+      nodes.forEach((m, i) => nodePos(i, t, m.position))
+      for (const c of edgeGroup.children) (c as THREE.Mesh).geometry.dispose()
+      edgeGroup.clear()
+      EDGES.forEach(([a, b]) => {
+        nodePos(a, t, va)
+        nodePos(b, t, vb)
+        dir.subVectors(vb, va)
+        const len = dir.length()
+        if (len < 1e-5) return
+        const geo = new THREE.CylinderGeometry(EDGE_R, EDGE_R, len, 12)
+        const mesh = new THREE.Mesh(geo, edgeMat)
+        mesh.position.copy(va).add(vb).multiplyScalar(0.5) // midpoint
+        // CylinderGeometry runs along +Y; rotate that axis onto the edge direction.
+        // setFromUnitVectors is the robust quaternion orientation (no Euler angles).
+        mesh.quaternion.setFromUnitVectors(Y, dir.normalize())
+        edgeGroup.add(mesh)
+      })
     }
+    let lastT = -1
 
-    // all 10 edges of the complete graph on 5 vertices
-    const E: [number, number][] = []
-    for (let i = 0; i < 5; i++) for (let j = i + 1; j < 5; j++) E.push([i, j])
+    const resize = () => {
+      const w = canvas.clientWidth || 1
+      const h = canvas.clientHeight || 1
+      renderer.setSize(w, h, false)
+      camera.aspect = w / h
+      camera.updateProjectionMatrix()
+    }
+    const ro = new ResizeObserver(resize)
+    ro.observe(canvas)
+    resize()
 
-    let rx = -0.35
-    let ryAuto = 0
-    let dragRX = 0
-    let dragRY = 0
+    // Drag to spin, auto-rotate when idle — same feel as the original canvas.
+    let autoY = 0
+    let dragX = 0
+    let dragY = 0
     let dragging = false
     let lx = 0
     let ly = 0
-
-    const rot = (p: number[], ax: number, ay: number): number[] => {
-      const x = p[0]
-      const y = p[1]
-      const z = p[2]
-      const cy = Math.cos(ay)
-      const sy = Math.sin(ay)
-      const x1 = x * cy + z * sy
-      const z1 = -x * sy + z * cy
-      const cx = Math.cos(ax)
-      const sx = Math.sin(ax)
-      const y1 = y * cx - z1 * sx
-      const z2 = y * sx + z1 * cx
-      return [x1, y1, z2]
-    }
-
-    const resize = () => {
-      const d = window.devicePixelRatio || 1
-      canvas.width = canvas.clientWidth * d
-      canvas.height = canvas.clientHeight * d
-      ctx.setTransform(d, 0, 0, d, 0, 0)
-    }
-    window.addEventListener('resize', resize)
-    resize()
-
     const onDown = (e: PointerEvent) => {
       dragging = true
       canvas.style.cursor = 'grabbing'
@@ -95,8 +163,8 @@ export default function K5Canvas({ depth }: Props) {
     }
     const onMove = (e: PointerEvent) => {
       if (!dragging) return
-      dragRY += (e.clientX - lx) * 0.01
-      dragRX += (e.clientY - ly) * 0.01
+      dragY += (e.clientX - lx) * 0.01
+      dragX += (e.clientY - ly) * 0.01
       lx = e.clientX
       ly = e.clientY
     }
@@ -109,74 +177,39 @@ export default function K5Canvas({ depth }: Props) {
     canvas.addEventListener('pointerup', onUp)
 
     let raf = 0
-    const draw = () => {
+    const animate = () => {
       const t = 1 - depthRef.current / 100
-      if (!dragging) ryAuto += 0.006
-      const damp = 1 - t // settle face-on as it flattens
-      const ax = (rx + dragRX) * damp
-      const ay = (ryAuto + dragRY) * damp
-      const w = canvas.clientWidth
-      const h = canvas.clientHeight
-      const cx = w / 2
-      const cy = h / 2
-      const s = Math.min(w, h) * 0.34
-      ctx.clearRect(0, 0, w, h)
-
-      const pts: Pt[] = []
-      for (let i = 0; i < 5; i++) {
-        const p = [
-          (1 - t) * P3[i][0] + t * P2[i][0],
-          (1 - t) * P3[i][1] + t * P2[i][1],
-          (1 - t) * P3[i][2] + t * P2[i][2],
-        ]
-        const r = rot(p, ax, ay)
-        pts.push({ x: cx + r[0] * s, y: cy - r[1] * s, z: r[2] })
+      if (Math.abs(t - lastT) > 0.002) {
+        lastT = t
+        rebuild(t)
       }
-
-      // sort edges far -> near so nearer edges' halos cut over/under gaps
-      const edges = E.map((e) => ({ a: e[0], b: e[1], z: (pts[e[0]].z + pts[e[1]].z) / 2 }))
-      edges.sort((p, q) => p.z - q.z)
-      edges.forEach((e) => {
-        const A = pts[e.a]
-        const B = pts[e.b]
-        ctx.strokeStyle = COL_HALO
-        ctx.lineWidth = 7
-        ctx.lineCap = 'round'
-        ctx.beginPath()
-        ctx.moveTo(A.x, A.y)
-        ctx.lineTo(B.x, B.y)
-        ctx.stroke()
-        ctx.strokeStyle = COL_EDGE
-        ctx.lineWidth = 2
-        ctx.beginPath()
-        ctx.moveTo(A.x, A.y)
-        ctx.lineTo(B.x, B.y)
-        ctx.stroke()
-      })
-
-      pts.forEach((p, i) => {
-        ctx.beginPath()
-        ctx.arc(p.x, p.y, 11, 0, Math.PI * 2)
-        ctx.fillStyle = COL_NODE
-        ctx.fill()
-        ctx.fillStyle = COL_NODETXT
-        ctx.font = '500 12px sans-serif'
-        ctx.textAlign = 'center'
-        ctx.textBaseline = 'middle'
-        ctx.fillText(String(i + 1), p.x, p.y)
-      })
-
-      raf = requestAnimationFrame(draw)
+      if (!dragging) autoY += 0.006
+      const damp = 1 - t // settle face-on (flat pentagon toward the viewer) at the 2D end
+      graph.rotation.set((-0.35 + dragX) * damp, (autoY + dragY) * damp, 0)
+      renderer.render(scene, camera)
+      raf = requestAnimationFrame(animate)
     }
-    raf = requestAnimationFrame(draw)
+    raf = requestAnimationFrame(animate)
 
     return () => {
       cancelAnimationFrame(raf)
-      window.removeEventListener('resize', resize)
+      ro.disconnect()
       mq.removeEventListener('change', readColors)
       canvas.removeEventListener('pointerdown', onDown)
       canvas.removeEventListener('pointermove', onMove)
       canvas.removeEventListener('pointerup', onUp)
+      for (const c of edgeGroup.children) (c as THREE.Mesh).geometry.dispose()
+      nodes.forEach((m) => {
+        const lbl = m.children[0] as THREE.Sprite | undefined
+        if (lbl) {
+          lbl.material.map?.dispose()
+          lbl.material.dispose()
+        }
+      })
+      nodeGeo.dispose()
+      nodeMat.dispose()
+      edgeMat.dispose()
+      renderer.dispose()
     }
   }, [])
 
